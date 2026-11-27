@@ -31,7 +31,7 @@ def test_migrations_upgrade_and_downgrade_from_empty(mysql_url):
             coll = c.execute(text("SELECT TABLE_COLLATION FROM information_schema.TABLES "
                                   "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME='requests'")).scalar()
             assert coll == "utf8mb4_0900_ai_ci"
-            assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0002_auth_profiles"
+            assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003_password_grant"
     finally:
         eng.dispose()
         _reset_schema(mysql_url)
@@ -45,7 +45,8 @@ def test_seed_loaded_only_once(db):
         assert [f["name"] for f in tree] == ["employee-attendance-management-system"]
         root = tree[0]
         assert [r["name"] for r in root["requests"]] == [
-            "Attendance - bulk schedule", "Warehouse - create", "Employee - create"]
+            "Attendance - bulk schedule", "Warehouse - create", "Employee - create",
+            "Attendance - bulk update schedule", "Employee - detail (auth check)"]
         assert root["auth"]["type"] == "bearer" and root["auth"]["token"] == "{{bearer_token}}"
         reqs = s.scalars(select(Request)).all()
         assert all(r.auth_config["type"] == "inherit" for r in reqs)
@@ -54,6 +55,19 @@ def test_seed_loaded_only_once(db):
         assert "ALLOW_MULTIPLE_SHIFTS_PER_DATE" in bulk.script            # the new bulk-schedule script
         wh = next(r for r in reqs if r.name == "Warehouse - create")
         assert "VALID_TIMEZONES" in wh.script and '"timezone": tz' in wh.script
+        emp = next(r for r in reqs if r.name == "Employee - create")
+        assert 'ROLE_NAME = "Employee"' in emp.script
+        upd = next(r for r in reqs if r.name == "Attendance - bulk update schedule")
+        assert (upd.method, upd.url) == ("PUT", "{{base_url}}/api/v1/attendance/schedule/bulk")
+        assert "updated_start_time" in upd.script
+        det = next(r for r in reqs if r.name == "Employee - detail (auth check)")
+        assert (det.method, det.url) == ("GET", "{{base_url}}/api/v1/employee/detail")
+        assert det.settings["pause_on_401"] is False
+        # every seeded sample file exists (a dangling one would break "Use sample")
+        from tests.helpers import ROOT
+        for r in reqs:
+            sf = (r.data_source or {}).get("sample_file")
+            assert sf is None or (ROOT / sf).exists(), sf
         env, variables, secrets, _ = svc.env_runtime(s)
         assert env.name == "Development" and variables == {"base_url": "https://eams.development.mofi.id", "bearer_token": ""}
         bt = s.scalar(select(EnvironmentVariable).where(EnvironmentVariable.key == "bearer_token",

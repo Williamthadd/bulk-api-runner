@@ -1,12 +1,12 @@
 """The seeded scripts against the sample files in samples/ (no network: ctx.call is faked)."""
 from app.sandbox import run_script
-from tests.helpers import EMPLOYEE_XLSX, SCHEDULE_XLSX, WAREHOUSE_XLSX, script
+from datetime import date, datetime, time
 
-ROLE = "dc74712f-42a2-44a8-a2c7-361851610bc6"
+from tests.helpers import WAREHOUSE_XLSX, employee_xlsx, schedule_xlsx, script, workbook
 
 
-def test_bulk_schedule_is_one_item_holding_an_array_of_groups():
-    r = run_script(script("attendance_bulk_schedule.py"), str(SCHEDULE_XLSX), timeout_s=30)   # no ctx.call needed
+def test_bulk_schedule_is_one_item_holding_an_array_of_groups(tmp_path):
+    r = run_script(script("attendance_bulk_schedule.py"), str(schedule_xlsx(tmp_path)), timeout_s=30)
     assert r.ok, r.traceback
     assert r.rows_read == 87 and r.skipped == []
     assert len(r.items) == 1 and r.items[0]["label"] == "3 employee schedule group(s)"
@@ -60,17 +60,37 @@ def test_warehouse_sample_row_skipped_for_latitude():
     assert r.skipped == [{"label": "row 2", "reason": "latitude -12839392.0 must be between -90 and 90"}]
 
 
-def test_employee_sample_phone_and_nik():
-    r = run_script(script("employee_create.py"), str(EMPLOYEE_XLSX), timeout_s=30)
-    assert r.ok and r.skipped == []
-    assert len(r.items) == 1
-    body = r.items[0]["body"]
-    assert body["phone_number"] == "08174949338"
-    assert body["nik"] == "3673829287458" and isinstance(body["nik"], str)
-    assert body["employee_primary_role_id"] == ROLE
-    assert body["employee_warehouse_role_id"] == {"role_id": ROLE, "warehouse_id": "3123-13cfwexr-423423-4234c235245c234"}
-    assert body["status"] == "active"
-    assert r.warnings and "13 digits" in r.warnings[0]["msg"]
+def test_employee_sample_phone_nik_and_role_names(tmp_path):
+    r = run_script(script("employee_create.py"), str(employee_xlsx(tmp_path)), timeout_s=30)
+    assert r.ok and r.skipped == [], r.traceback
+    assert r.items == [{"label": "william.thaddeus@moladin.ai", "body": {
+        "employee_email": "william.thaddeus@moladin.ai",
+        "employee_name": "William Thaddeus",
+        "employee_primary_role": "Employee",
+        "employee_warehouse_role_id": [{"role": "Employee", "warehouse": "Sample Warehouse 1"}],
+        "moladin_employee_number": "MDI12345",
+        "nik": "3673829287458",                 # numeric cell -> string, no ".0"
+        "phone_number": "08174949338",          # leading zero restored
+        "status": "active"}}]
+    assert r.warnings and "13 digits (expected 16)" in r.warnings[0]["msg"]
+
+
+def test_employee_rules(tmp_path):
+    hdr = ["employee_name", "email", "phone_number", "warehouse", "nik", "moladin_employee_number"]
+    r = run_script(script("employee_create.py"), str(workbook(tmp_path, hdr, [
+        ["A", "a@x.com", "+62 812-3456", " Main   WH ", "1234567890123456", "MDI1"],
+        ["B", "A@x.com", "0812", "Main WH", "", "MDI2"],              # same email again
+        ["C", "c@x.com", "0812", "", "", "MDI3"],                     # no warehouse
+        ["D", "d-at-x.com", "0812", "Main WH", "", "MDI4"],           # bad email
+        ["E", "e@x.com", "6281", "Main WH", "", ""],                  # no employee number
+    ])), timeout_s=30)
+    assert r.ok, r.traceback
+    assert [i["body"]["phone_number"] for i in r.items] == ["08123456"]
+    assert r.items[0]["body"]["employee_warehouse_role_id"] == [{"role": "Employee", "warehouse": "Main WH"}]
+    assert r.warnings == []                                          # 16-digit nik: no warning
+    assert [s["reason"] for s in r.skipped] == [
+        "duplicate email A@x.com in file", "warehouse (name) is required",
+        "valid email is required (max 100)", "moladin_employee_number is required (max 50)"]
 
 
 def test_warehouse_timezone_and_old_headers():
@@ -91,3 +111,50 @@ def test_warehouse_timezone_and_old_headers():
     assert [s["reason"] for s in r.skipped] == [
         "timezone is required (WIB, WITA or WIT)", "timezone 'GMT' must be one of WIB, WITA, WIT",
         "attendance_radius_meter 10.5 must be a whole number"]
+
+
+UPDATE_HDR = ["email", "warehouse_name", "date", "current_start_time", "current_end_time",
+              "updated_date", "updated_start_time", "updated_end_time"]
+
+
+def test_bulk_update_schedule_one_item_with_hh_mm_times(tmp_path):
+    r = run_script(script("attendance_bulk_update_schedule.py"), str(workbook(tmp_path, UPDATE_HDR, [
+        ["A@X.com ", "Main  WH", datetime(2026, 2, 2), time(9), time(18), None, time(10), time(19)],
+        ["a@x.com", "main wh", "2026-02-01", "09:00", "18:00", date(2026, 2, 3), "13:00", "22:00"],
+        ["b@x.com", "Other WH", datetime(2026, 2, 1), time(8, 0, 40), time(17), None, time(8), time(16)],
+    ])), timeout_s=30)
+    assert r.ok and r.skipped == [], r.traceback
+    assert len(r.items) == 1 and r.items[0]["label"] == "2 employee schedule group(s)"
+    a, b = r.items[0]["body"]
+    assert list(a) == ["email", "schedules", "warehouse_name"]
+    assert a["email"] == "a@x.com" and a["warehouse_name"] == "Main WH"      # first spelling kept, spaces collapsed
+    assert a["schedules"] == [                                                # sorted by the current shift
+        {"current_end_time": "18:00", "current_start_time": "09:00", "date": "2026-02-01",
+         "updated_date": "2026-02-03", "updated_end_time": "22:00", "updated_start_time": "13:00"},
+        {"current_end_time": "18:00", "current_start_time": "09:00", "date": "2026-02-02",
+         "updated_date": "2026-02-02", "updated_end_time": "19:00", "updated_start_time": "10:00"}]   # blank -> same day
+    assert b["schedules"][0]["current_start_time"] == "08:01"                # rounded to the minute
+
+
+def test_bulk_update_schedule_bad_row_skips_the_group(tmp_path):
+    r = run_script(script("attendance_bulk_update_schedule.py"), str(workbook(tmp_path, UPDATE_HDR, [
+        ["a@x.com", "WH", "2026-02-01", "09:00", "18:00", None, "19:00", "10:00"],   # updated end before start
+        ["a@x.com", "WH", "2026-02-02", "09:00", "18:00", None, "10:00", "19:00"],
+        ["b@x.com", "WH", "2026-02-01", "09:00", "18:00", None, "9am", "19:00"],     # not hh:mm
+        ["c@x.com", "WH", "2026-02-01", "09:00", "18:00", None, "10:00", "19:00"],
+        ["c@x.com", "WH", "2026-02-01", "09:00", "18:00", None, "11:00", "20:00"],   # same current shift twice
+        ["", "WH", "2026-02-01", "09:00", "18:00", None, "10:00", "19:00"],
+        ["d@x.com", "WH", "2026-02-01", "09:00", "18:00", None, None, "19:00"],      # missing updated start
+    ])), timeout_s=30)
+    assert r.ok and r.items == [], r.traceback
+    reasons = {s["label"]: s["reason"] for s in r.skipped}
+    assert "updated_end_time must be after updated_start_time" in reasons["a@x.com / WH"]
+    assert "updated_start_time must be hh:mm, got '9am'" in reasons["b@x.com / WH"]
+    assert "duplicate row for the shift 2026-02-01 09:00-18:00" in reasons["c@x.com / WH"]
+    assert reasons["row 7"] == "email and warehouse_name are required"
+    assert "updated_start_time is required" in reasons["d@x.com / WH"]
+
+
+def test_employee_detail_needs_no_file():
+    r = run_script(script("employee_detail.py"), None, timeout_s=30)
+    assert r.ok and r.items == [{"label": "employee detail of the current token", "body": None}]

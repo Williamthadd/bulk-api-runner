@@ -78,7 +78,7 @@ class EnvironmentVariable(Base):
 
 
 class AuthProfile(Base):
-    """OAuth2 token endpoint used to fetch Bearer tokens automatically (client credentials)."""
+    """OAuth2 token endpoint used to fetch Bearer tokens automatically (client credentials or password grant)."""
     __tablename__ = "auth_profiles"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(100), unique=True)
@@ -87,6 +87,8 @@ class AuthProfile(Base):
     client_secret: Mapped[str | None] = mapped_column(Text, nullable=True)   # Fernet-encrypted
     grant_type: Mapped[str] = mapped_column(String(50), default="client_credentials")
     scope: Mapped[str] = mapped_column(String(500), default="")
+    username: Mapped[str] = mapped_column(String(500), default="")            # password grant only
+    password: Mapped[str | None] = mapped_column(Text, nullable=True)         # Fernet-encrypted
     created_at: Mapped[datetime] = mapped_column(DT, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DT, default=utcnow, onupdate=utcnow)
 

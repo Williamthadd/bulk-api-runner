@@ -8,7 +8,7 @@ from app import main
 from app import db as appdb
 from app import services as svc
 from tests.fake_server import FakeServer
-from tests.helpers import EMPLOYEE_XLSX
+from tests.helpers import EMPLOYEE_XLSX, employee_xlsx, schedule_xlsx, workbook
 
 pytestmark = pytest.mark.db
 
@@ -23,9 +23,15 @@ def fake_eams(req):
         email = req["query"].get("value", "")
         items = [{"id": IDS[email], "employee_email": email}] if email in IDS else []
         return 200, {"code": 200, "msg": "success", "data": {"items": items, "page": 1}}
-    if p == "/api/v1/attendance/schedule/bulk":
+    if p == "/api/v1/attendance/schedule/bulk" and req["method"] == "POST":
         n = sum(len(g["schedules"]) for g in req["json"])        # the body is an array of groups
         return 202, {"code": 202, "msg": "accepted", "data": {"upload_id": "up-1", "schedule_count": n, "batch_count": 1}}
+    if p == "/api/v1/employee/detail":
+        if req["headers"].get("authorization") != "Bearer good-token":
+            return 401, {"code": 401, "msg": "token is malformed", "data": None}
+        return 200, {"code": 200, "msg": "success", "data": {"employee_email": "me@example.com"}}
+    if p == "/api/v1/attendance/schedule/bulk" and req["method"] == "PUT":
+        return 200, {"code": 200, "msg": "updated", "data": {"updated": sum(len(g["schedules"]) for g in req["json"])}}
     if p == "/api/v1/employee/create":
         if "dup" in (req["json"] or {}).get("employee_email", ""):
             return 200, {"code": 409, "msg": "employee email already exists", "data": None}
@@ -62,10 +68,14 @@ def wait_run(c, run_id, timeout=15):
     raise AssertionError("run did not finish")
 
 
-def test_bulk_schedule_is_one_request_with_an_array_body_and_202(client):
+def upload(c, rid, path):
+    return c.post(f"/api/requests/{rid}/upload", files={"file": (path.name, path.read_bytes())}).json()
+
+
+def test_bulk_schedule_is_one_request_with_an_array_body_and_202(client, tmp_path):
     c, rid = client, client.req["Attendance - bulk schedule"]
     set_token(c, "tok-123456")
-    up = c.post(f"/api/requests/{rid}/use-sample").json()
+    up = upload(c, rid, schedule_xlsx(tmp_path))
     assert up["preview"]["types"] == {"email": "text", "warehouse": "text", "date": "date",
                                       "start_time": "time", "end_time": "time"}
     dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
@@ -121,9 +131,9 @@ def test_ctx_call_reaches_another_request_with_the_folder_token(client):
     assert any(l.startswith("[ctx.call] Employee - find by email") for l in dr["logs"])
 
 
-def test_empty_token_blocks_send(client):
+def test_empty_token_blocks_send(client, tmp_path):
     c, rid = client, client.req["Employee - create"]
-    up = c.post(f"/api/requests/{rid}/use-sample").json()
+    up = upload(c, rid, employee_xlsx(tmp_path))
     dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
     assert dr["ok"] and len(dr["items"]) == 1
     assert dr["items"][0]["body"]["phone_number"] == "08174949338"
@@ -134,10 +144,11 @@ def test_empty_token_blocks_send(client):
     assert not [x for x in c.srv.requests if x["path"] == "/api/v1/employee/create"]
 
 
-def test_changes_after_dry_run_require_new_dry_run(client):
+def test_changes_after_dry_run_require_new_dry_run(client, tmp_path):
     c, rid = client, client.req["Employee - create"]
     set_token(c, "tok-abcdef")
-    up = c.post(f"/api/requests/{rid}/use-sample").json()
+    emp = employee_xlsx(tmp_path)
+    up = upload(c, rid, emp)
     dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
     assert c.get(f"/api/requests/{rid}").json()["dry_run"]["valid"] is True
     script = c.get(f"/api/requests/{rid}").json()["script"]
@@ -148,7 +159,7 @@ def test_changes_after_dry_run_require_new_dry_run(client):
     # a different file also invalidates it
     c.put(f"/api/requests/{rid}", json={"script": script})
     assert c.get(f"/api/requests/{rid}").json()["dry_run"]["valid"] is True
-    up2 = c.post(f"/api/requests/{rid}/upload", files={"file": ("x.xlsx", open(EMPLOYEE_XLSX, "rb").read() + b"")}).json()
+    up2 = c.post(f"/api/requests/{rid}/upload", files={"file": ("x.xlsx", emp.read_bytes())}).json()
     assert up2["upload"]["id"] != up["upload"]["id"]
     dr2 = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up2["upload"]["id"]}).json()
     run = c.post(f"/api/requests/{rid}/send", json={"mode": "send_first", "fingerprint": dr2["fingerprint"]}).json()
@@ -191,14 +202,14 @@ def test_manual_authorization_header_rejected(client):
     assert c.put(f"/api/requests/{rid}", json={"headers": [{"key": "X-Trace", "value": "1"}]}).status_code == 200
 
 
-def test_request_override_token_is_sent(client):
+def test_request_override_token_is_sent(client, tmp_path):
     c, rid = client, client.req["Employee - create"]
     set_token(c, "folder-token")
     c.put(f"/api/requests/{rid}", json={"auth": {"type": "bearer", "token": "override-token-1"}})
     d = c.get(f"/api/requests/{rid}").json()
     assert d["auth"]["token"] is None and d["auth"]["has_token"]       # literal never echoed back
     assert d["effective_auth"]["source"] == "request"
-    up = c.post(f"/api/requests/{rid}/use-sample").json()
+    up = upload(c, rid, employee_xlsx(tmp_path))
     dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
     run = c.post(f"/api/requests/{rid}/send", json={"mode": "send", "fingerprint": dr["fingerprint"]}).json()
     wait_run(c, run["id"])
@@ -269,3 +280,42 @@ def test_header_row_beyond_end_is_reset_to_1_on_upload(client):
     assert c.get(f"/api/requests/{rid}").json()["data_source"]["header_row"] == 1
     dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
     assert dr["ok"]
+
+
+def test_auth_check_request_needs_no_file(client):
+    """Employee - detail (auth check): dry run without a file, then one GET with only the Bearer token."""
+    c, rid = client, client.req["Employee - detail (auth check)"]
+    set_token(c, "good-token")
+    dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": None}).json()
+    assert dr["ok"] and len(dr["items"]) == 1
+    run = c.post(f"/api/requests/{rid}/send", json={"mode": "send", "fingerprint": dr["fingerprint"]}).json()
+    d = wait_run(c, run["id"])
+    assert d["run"]["status"] == "Done" and d["run"]["success_count"] == 1
+    got = [r for r in c.srv.requests if r["path"] == "/api/v1/employee/detail"][-1]
+    assert got["method"] == "GET" and got["json"] is None and "content-type" not in got["headers"]
+    item = c.get(f"/api/runs/{run['id']}/items/1").json()
+    assert "me@example.com" in item["response_body"]
+    # a bad token: the run does not pause (pause_on_401 is off), the item simply fails with the 401
+    set_token(c, "bad-token")
+    run = c.post(f"/api/requests/{rid}/send", json={"mode": "send", "fingerprint": dr["fingerprint"]}).json()
+    d = wait_run(c, run["id"])
+    assert d["run"]["status"] == "Done" and d["run"]["failed_count"] == 1
+    assert d["items"][0]["http_status"] == 401 and "token is malformed" in d["items"][0]["message"]
+
+
+def test_bulk_update_schedule_is_one_put(client, tmp_path):
+    c, rid = client, client.req["Attendance - bulk update schedule"]
+    set_token(c, "tok-123456")
+    up = upload(c, rid, workbook(tmp_path, [
+        "email", "warehouse_name", "date", "current_start_time", "current_end_time",
+        "updated_date", "updated_start_time", "updated_end_time"], [
+        ["a@x.com", "WH", "2026-02-01", "09:00", "18:00", None, "10:00", "19:00"],
+        ["b@x.com", "WH", "2026-02-01", "09:00", "18:00", "2026-02-02", "10:00", "19:00"]]))
+    dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
+    assert dr["ok"] and len(dr["items"]) == 1 and len(dr["items"][0]["body"]) == 2
+    run = c.post(f"/api/requests/{rid}/send", json={"mode": "send", "fingerprint": dr["fingerprint"]}).json()
+    d = wait_run(c, run["id"])
+    assert d["run"]["success_count"] == 1
+    sent = [r for r in c.srv.requests if r["path"] == "/api/v1/attendance/schedule/bulk"][-1]
+    assert sent["method"] == "PUT" and [g["email"] for g in sent["json"]] == ["a@x.com", "b@x.com"]
+    assert sent["json"][1]["schedules"][0]["updated_date"] == "2026-02-02"

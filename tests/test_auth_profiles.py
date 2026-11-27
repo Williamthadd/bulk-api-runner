@@ -16,6 +16,7 @@ from app.runner import DONE, PAUSED, RunManager, RunState
 from tests.fake_server import FakeServer
 
 SECRET = "test-client-secret-123"
+PASSWORD = " p@ss word&=!!! "          # outer spaces and form-special characters must arrive unchanged
 
 
 def jwt(exp_in=300, n=0):
@@ -35,7 +36,9 @@ class TokenEndpoint:
         if req["path"] == "/token":
             form = {k: v[0] for k, v in parse_qs(req["json"] if isinstance(req["json"], str) else "").items()}
             self.forms.append({**form, "_ctype": req["headers"].get("content-type", "")})
-            if form.get("client_secret") != SECRET:
+            by_password = form.get("grant_type") == "password"
+            ok = form.get("password") == PASSWORD if by_password else form.get("client_secret") == SECRET
+            if not ok:
                 return 401, {"error": "unauthorized_client", "error_description": "Invalid client or Invalid client credentials"}
             tok = jwt(n=len(self.issued) + 1)
             self.issued.append(tok)
@@ -106,6 +109,26 @@ def test_prepare_uses_fetched_token_or_explains():
     assert p.ok and p.headers == {"Authorization": "Bearer abc", "Content-Type": "application/json"}
     cfg, src = he.resolve_auth({"type": "inherit"}, [{"type": "inherit"}, {"type": "profile", "profile_id": 3}])
     assert cfg["profile_id"] == 3 and src == "folder (+1 up)"
+
+
+def test_password_grant_form():
+    ep = TokenEndpoint()
+    with FakeServer(ep) as srv:
+        p = oauth.ProfileSpec(id=5, name="U", token_url=f"{srv.url}/token", client_id="swagger-client", client_secret="",
+                              grant_type="password", username="someone@example.com", password=PASSWORD)
+        r = oauth.get_token(p, {})
+        p.password = "wrong-pass-9"
+        bad = oauth.get_token(p, {})
+    assert r.ok, r.error
+    f = dict(ep.forms[0])
+    assert f.pop("_ctype").startswith("application/x-www-form-urlencoded")
+    assert f == {"client_id": "swagger-client", "grant_type": "password", "username": "someone@example.com",
+                 "password": PASSWORD}                                       # no client_secret
+    assert not bad.ok and "wrong-pass-9" not in bad.error
+    missing = oauth.get_token(oauth.ProfileSpec(id=6, name="M", token_url="http://h", client_id="c", client_secret="",
+                                                grant_type="password"), {})
+    assert "username is empty" in missing.error and "password is empty" in missing.error
+    assert "client_secret" not in missing.error
 
 
 # --------------------------------------------------------------------------- runner
@@ -211,7 +234,7 @@ def test_profile_crud_never_returns_secret(client):
     assert p["has_secret"] and SECRET not in json.dumps(p)
     assert c.post("/api/auth-profiles", json=body).status_code == 409                  # name taken
     assert c.post("/api/auth-profiles", json={**body, "name": "X", "client_secret": ""}).status_code == 400
-    assert c.post("/api/auth-profiles", json={**body, "name": "Y", "grant_type": "password"}).status_code == 400
+    assert c.post("/api/auth-profiles", json={**body, "name": "Y", "grant_type": "implicit"}).status_code == 400
     assert SECRET not in c.get("/api/auth-profiles").text
     # empty secret on update keeps the saved one
     p2 = c.patch(f"/api/auth-profiles/{p['id']}", json={"client_secret": "", "client_id": "eams-admin"}).json()
@@ -262,3 +285,26 @@ def test_folder_profile_is_used_for_sending(client):
     assert SECRET not in json.dumps(doc) and c.srv.url + "/token" not in json.dumps(doc)
     imp = c.post("/api/import", json=doc).json()
     assert imp["auth"]["type"] == "profile" and imp["auth"]["profile_id"] == p["id"]
+
+
+@pytest.mark.db
+def test_password_grant_profile_crud_and_switching(client):
+    c = client
+    base = {"name": "User-Auth", "token_url": f"{c.srv.url}/token", "client_id": "swagger-client", "grant_type": "password"}
+    assert "username" in c.post("/api/auth-profiles", json={**base, "password": PASSWORD}).json()["detail"]
+    assert "password" in c.post("/api/auth-profiles", json={**base, "username": "u@x"}).json()["detail"]
+    p = c.post("/api/auth-profiles", json={**base, "username": "u@x", "password": PASSWORD}).json()
+    assert p["has_password"] and p["username"] == "u@x" and not p["has_secret"]
+    assert "p@ss" not in c.get("/api/auth-profiles").text
+    assert c.post(f"/api/auth-profiles/{p['id']}/test").json()["ok"]
+    from app.models import AuthProfile
+    with appdb.session_scope() as s:
+        assert s.get(AuthProfile, p["id"]).password.startswith("enc:v1:")
+    # empty password on update keeps the saved one
+    assert c.patch(f"/api/auth-profiles/{p['id']}", json={"password": ""}).json()["has_password"]
+    # switching grant type needs the new credential and drops the old ones
+    url = f"/api/auth-profiles/{p['id']}"
+    assert c.patch(url, json={"grant_type": "client_credentials"}).status_code == 400
+    q = c.patch(url, json={"grant_type": "client_credentials", "client_secret": SECRET}).json()
+    assert q["has_secret"] and not q["has_password"] and q["username"] == ""
+    assert c.post(f"{url}/test").json()["ok"]

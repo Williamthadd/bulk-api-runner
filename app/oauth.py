@@ -1,8 +1,8 @@
-"""Auth profiles: fetch Bearer tokens from an OAuth2 token endpoint (client credentials grant)
+"""Auth profiles: fetch Bearer tokens from an OAuth2 token endpoint (client credentials or password grant)
 and cache them in memory until shortly before they expire.
 
-Tokens are never written to the database or the logs. The client secret is only used here, for the
-POST to the token endpoint, and is masked in every error message.
+Tokens are never written to the database or the logs. The client secret and password are only used here,
+for the POST to the token endpoint, and are masked in every error message.
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from .templating import mask_text, render
 
 log = logging.getLogger("bulk_runner.oauth")
 
-GRANT_TYPES = ("client_credentials",)
+GRANT_TYPES = ("client_credentials", "password")
 FETCH_TIMEOUT_S = 15.0
 DEFAULT_LIFETIME_S = 300      # when the endpoint does not say how long the token lives
 MAX_MARGIN_S = 30             # refresh this long before expiry (or 10% of the lifetime if shorter)
@@ -36,6 +36,9 @@ class ProfileSpec:
     grant_type: str = "client_credentials"
     scope: str = ""
     secret_unreadable: bool = False
+    username: str = ""
+    password: str = ""
+    password_unreadable: bool = False
 
 
 @dataclass
@@ -73,26 +76,31 @@ def _lock_for(key: tuple) -> threading.Lock:
 def resolve(p: ProfileSpec, variables: dict[str, str]) -> tuple[dict[str, str], list[str]]:
     """Render {{variables}} in the profile fields. Returns (values, errors)."""
     vals, errors = {}, []
-    for field in ("token_url", "client_id", "client_secret", "scope"):
+    by_password = p.grant_type == "password"
+    used = ("username", "password") if by_password else ("client_secret",)
+    for field in ("token_url", "client_id", "scope", *used):
         v, miss = render(getattr(p, field) or "", variables)
         if miss:
             errors.append(f"{field} uses undefined variable(s): {', '.join(sorted(miss))}")
-        vals[field] = v.strip()
-    if p.secret_unreadable:
+        vals[field] = v if field == "password" else v.strip()   # a password may contain outer spaces
+    if by_password and p.password_unreadable:
+        errors.append("the saved password cannot be decrypted (encryption key changed). Enter it again.")
+    if not by_password and p.secret_unreadable:
         errors.append("the saved client secret cannot be decrypted (encryption key changed). Enter it again.")
     if not vals["token_url"].lower().startswith(("http://", "https://")):
         errors.append("the token URL must start with http:// or https://")
     if not vals["client_id"]:
         errors.append("client_id is empty")
-    if not vals["client_secret"]:
-        errors.append("client_secret is empty")
+    for field in used:
+        if not vals[field]:
+            errors.append(f"{field} is empty")
     if p.grant_type not in GRANT_TYPES:
-        errors.append(f"grant_type '{p.grant_type}' is not supported (only client_credentials)")
+        errors.append(f"grant_type '{p.grant_type}' is not supported ({', '.join(GRANT_TYPES)})")
     return vals, errors
 
 
 def _key(p: ProfileSpec, vals: dict[str, str]) -> tuple:
-    raw = "\x00".join([vals["token_url"], vals["client_id"], vals["client_secret"], p.grant_type, vals["scope"]])
+    raw = "\x00".join([p.grant_type, *(f"{k}={vals[k]}" for k in sorted(vals))])
     return (p.id, hashlib.sha256(raw.encode()).hexdigest())
 
 
@@ -117,10 +125,13 @@ def _describe_error(resp: httpx.Response) -> str:
 
 
 def _fetch(p: ProfileSpec, vals: dict[str, str], timeout_s: float) -> TokenResult:
-    form = {"grant_type": p.grant_type, "client_id": vals["client_id"], "client_secret": vals["client_secret"]}
+    # form-encoded, e.g. client_id=...&grant_type=password&username=...&password=...
+    form = {"client_id": vals["client_id"], "grant_type": p.grant_type}
+    credentials = ("username", "password") if p.grant_type == "password" else ("client_secret",)
+    form.update({k: vals[k] for k in credentials})
     if vals["scope"]:
         form["scope"] = vals["scope"]
-    secrets = [vals["client_secret"]]
+    secrets = [vals[k] for k in ("client_secret", "password") if vals.get(k)]
     t0 = time.time()
     try:
         with httpx.Client(follow_redirects=False) as c:

@@ -9,7 +9,7 @@ bodies. You inspect the result with a **dry run**, which sends nothing, and then
 Business logic is not hard-coded per endpoint. Each request stores its own script.
 
 - REST/JSON only: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`. Raw JSON bodies only.
-- Auth: **Bearer Token**. Either you paste a token, or an **auth profile** (OAuth2 client credentials) fetches and
+- Auth: **Bearer Token**. Either you paste a token, or an **auth profile** (OAuth2 client credentials or password grant) fetches and
   refreshes it for you.
 - Runs on your machine at `http://127.0.0.1:8765`. The data lives in MySQL 8.4 in Docker.
 
@@ -116,19 +116,21 @@ Windows no** (there the timeout is the only limit).
 
 ### Auth profiles (automatic tokens)
 
-An auth profile stores how to get a token from an OAuth2 token endpoint with the **client credentials** grant, so
-you never paste a token:
+An auth profile stores how to get a token from an OAuth2 token endpoint, with the **client_credentials** or the
+**password** grant, so you never paste a token:
 
 1. Top bar → **Auth profiles** → fill in *Name* (e.g. `EAMS-Auth`), *Token URL* (the `.../protocol/openid-connect/token`
-   endpoint), *client_id*, *grant_type* `client_credentials` and *client_secret* → **Save & test**. The test fetches a
-   token and shows its length and expiry (never the token itself).
+   endpoint), *client_id* and *grant_type*. For `client_credentials` enter the *client_secret*; for `password` enter
+   *username* and *password* (no client secret is sent). Then **Save & test**: it fetches a token and shows its length
+   and expiry (never the token itself).
 2. Open the collection folder (or a single request) → Auth → **Auth profile (automatic token)** → pick the profile →
    Save. Every request that inherits now shows *Auto token: EAMS-Auth* in its status line.
 
 How it works:
 
-- The app POSTs `grant_type`, `client_id` and `client_secret` (form-encoded) to the token URL and sends the returned
-  `access_token` as `Authorization: Bearer <token>`.
+- The app POSTs to the token URL as `application/x-www-form-urlencoded`: `client_id`, `grant_type` and either
+  `client_secret` or `username` + `password` (plus `scope` if set). It sends the returned `access_token` as
+  `Authorization: Bearer <token>`. Switching a profile's grant type deletes the other grant's saved credentials.
 - The token is kept **in memory only** (never in MySQL, logs or `run_items`) and reused until shortly before it
   expires (`expires_in` from the response, or the JWT `exp`). A restart simply fetches a new one.
 - If the API answers **401**, the app throws the cached token away, fetches a new one and sends the same item again,
@@ -136,7 +138,7 @@ How it works:
   profile and click Resume. If the token endpoint itself fails (wrong secret, unreachable), the run pauses with the
   endpoint's error message.
 - The send confirmation (and Copy as cURL) fetch a token first, so wrong credentials show up before anything is sent.
-- The client secret is encrypted like other secrets, never shown again (leave the field empty to keep it) and never
+- The client secret and the password are encrypted like other secrets, never shown again (leave the field empty to keep it) and never
   exported. Exports only contain the profile **name**; on import it is linked to the profile with the same name, or
   falls back to *Inherit* if there is none.
 - `{{variables}}` from the active environment work in the token URL, client_id, client_secret and scope.
@@ -186,9 +188,11 @@ On first start (empty `folders` table) the app loads `seed/collection.json` with
 
 | Request | Method / URL | Source |
 |---|---|---|
-| Attendance - bulk schedule | `POST {{base_url}}/api/v1/attendance/schedule/bulk` | `samples/EAMS_Schedule_template_2.xlsx` (columns `email`, `warehouse`, `date`, `start_time`, `end_time`). **One request** whose body is an array with one element per (employee, warehouse): `{email, warehouse_name, schedules: [...]}`. The backend resolves the employee and warehouse from the email and warehouse name, so no lookups or UUIDs are needed. A bad row skips that whole employee/warehouse group. |
+| Attendance - bulk schedule | `POST {{base_url}}/api/v1/attendance/schedule/bulk` | Your file (no sample; columns `email`, `warehouse`, `date`, `start_time`, `end_time`). **One request** whose body is an array with one element per (employee, warehouse): `{email, warehouse_name, schedules: [...]}`. The backend resolves the employee and warehouse from the email and warehouse name, so no lookups or UUIDs are needed. A bad row skips that whole employee/warehouse group. |
 | Warehouse - create | `POST {{base_url}}/api/v1/warehouse/create` | `samples/Eams_New_Warehouse_Registration_Template.xlsx`. Needs a `timezone` column (`WIB`, `WITA` or `WIT`); the sample file has none, so its row is skipped. |
-| Employee - create | `POST {{base_url}}/api/v1/employee/create` | `samples/EAMS_NEW_EMPLOYEE_TEMPLATE.xlsx` |
+| Employee - create | `POST {{base_url}}/api/v1/employee/create` | `samples/EAMS_NEW_EMPLOYEE_TEMPLATE.xlsx`. One request per row; columns `employee_name`, `email`, `phone_number`, `warehouse` (name), `nik`, `moladin_employee_number` (the old spaced headers also work). Roles are sent by name (`Employee`). The sample still has `warehouse_uuid` instead of `warehouse`, so its row is skipped. |
+| Attendance - bulk update schedule | `PUT {{base_url}}/api/v1/attendance/schedule/bulk` | Your file (columns `email`, `warehouse_name`, `date`, `current_start_time`, `current_end_time`, `updated_date`, `updated_start_time`, `updated_end_time`). **One request** with an array body, one element per (employee, warehouse); times are sent as `HH:MM`; a blank `updated_date` keeps the shift on the same day. |
+| Employee - detail (auth check) | `GET {{base_url}}/api/v1/employee/detail` | No file. One GET that returns the profile of whoever owns the token: **Run (dry run)**, then **Send**, and open the item in the monitor. A success means the token or auth profile works. *Pause on 401* is off here, so a bad token simply shows as a failed item with the 401 message. |
 
 The environments **Development** (`base_url = https://eams.development.mofi.id`) and **Production** (`base_url` empty)
 both have an empty secret `bearer_token`. Paste a token before sending, or set up an auth profile (no auth profile is
@@ -196,7 +200,7 @@ seeded: the client secret is yours to enter).
 
 ## Secrets and the encryption key
 
-Bearer tokens on folders/requests, auth profile client secrets and every environment variable flagged *secret* are **encrypted in the
+Bearer tokens on folders/requests, auth profile client secrets and passwords, and every environment variable flagged *secret* are **encrypted in the
 application (Fernet) before they are written to MySQL**. The key is in `data/secret.key`. It is created on the
 first run (permission `0600` where supported) and is **not** in the database and not in exports.
 
@@ -249,10 +253,12 @@ python devtools/fake_eams.py --port 8899 --expire-after 3 --fail-503 1
 
 Create an environment with `base_url = http://127.0.0.1:8899` and any `bearer_token`. `--expire-after N` makes the first
 token return 401 after N calls (to try the pause/resume flow). `--fail-503 K` makes the first K bulk calls return
-503 (to see the retry). Emails containing `dup` are rejected with `code 409`.
+503 (to see the retry). Emails containing `dup` are rejected with `code 409`. `GET /api/v1/employee/detail` returns a
+fake profile, and `PUT /api/v1/attendance/schedule/bulk` answers `code 200`.
 
 It also has a token endpoint for auth profiles: Token URL `http://127.0.0.1:8899/token`, any client_id, client_secret
-`local-secret` (change with `--client-secret`, token lifetime with `--token-ttl`). With `--expire-after 3` the first
+`local-secret` (change with `--client-secret`), or the password grant with any username and password
+`local-password` (`--password`); token lifetime with `--token-ttl`. With `--expire-after 3` the first
 fetched token stops working after 3 calls and you can watch the app fetch a new one by itself.
 
 ## Tests
@@ -270,12 +276,12 @@ API: HTTP tests use a fake local server.
 |---|---|
 | `test_xlsx_loader.py` | date/time/number types, empty rows skipped, sheet + header row, duplicate/blank headers, type detection |
 | `test_sandbox.py` | items/logs/skip/warn, line numbers in tracebacks, syntax errors, timeout kill, hard exit, read-only `ctx.vars`, `ctx.call` RPC, `DryRunBlocked` |
-| `test_default_scripts.py` | the three seed scripts against `samples/`: one bulk-schedule item with an array body of 31/25/31 shifts per employee in file order, bad-row skipping, warehouse latitude skip and timezone rules, employee phone `08174949338` and `nik` as a string |
+| `test_default_scripts.py` | the five seed scripts, on the sample files converted to today's columns (`tests/helpers.py`): one bulk-schedule item with an array body of 31/25/31 shifts per employee in file order, bad-row skipping, bulk update (`HH:MM`, blank `updated_date`, bad rows), warehouse latitude skip and timezone rules, employee phone `08174949338`, `nik` as a string and role names, the auth check without a file |
 | `test_auth.py` | folder vs request token, manual Authorization rejected, empty token blocks, cURL masking, success criteria |
 | `test_runner.py` | success, `code != 200` = failure, 503 retry + backoff, 4xx never retried, stop on error, 401 pause → Resume re-sends only that item with the new token, 401 as failure when disabled, pause/stop, masking |
 | `test_db.py` | Alembic upgrade/downgrade from empty, seed only once, encryption at rest + lost key, export without secrets, cascade folder → request, retention, masking + 64 KB truncation in `run_items`, DB unavailable (503 + health), runner survives a DB outage, upload expiry |
 | `test_auth_profiles.py` | token endpoint form + caching + refresh before expiry, readable/masked errors, run refreshes once after 401 then pauses, pause when the token cannot be fetched, profile CRUD never returns the secret, folder profile used for dry run/cURL/send, delete blocked while in use, export/import by name |
-| `test_api.py` | end-to-end through the HTTP API: upload → dry run → send → 202 accepted data → history after restart → CSV; send guards (empty token, changed script/file, skipped items); `DryRunBlocked`; `ctx.call` through the engine; request token override; retry failed only; tree CRUD and move; upload limits |
+| `test_api.py` | end-to-end through the HTTP API: upload → dry run → send → 202 accepted data → history after restart → CSV; send guards (empty token, changed script/file, skipped items); `DryRunBlocked`; `ctx.call` through the engine; auth-check GET (no file, 401 shown as a failure); bulk update PUT; request token override; retry failed only; tree CRUD and move; upload limits |
 
 ## Project layout
 

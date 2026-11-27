@@ -1,4 +1,4 @@
-// Auth profiles: OAuth2 token endpoints (client credentials). The app fetches and refreshes Bearer tokens itself.
+// Auth profiles: OAuth2 token endpoints (client credentials or password grant). The app fetches and refreshes Bearer tokens itself.
 import { GET, POST, PATCH, DEL } from './api.js';
 import { el, clear, toast, modal, confirmDialog, secretInput } from './util.js';
 import { state, emit } from './store.js';
@@ -35,7 +35,7 @@ export async function openProfileManager(focusId) {
   const list = el('div.env-list');
   const pane = el('div.grow.col');
   const body = el('div.col',
-    el('div.note.note-info', 'An auth profile gets the Bearer token for you from an OAuth2 token endpoint (client credentials). Choose it in the Auth tab of a folder or request and you never paste a token again: the app fetches one when needed, reuses it until shortly before it expires, and fetches a new one after a 401. The client secret is encrypted in the database, never shown again and never exported.'),
+    el('div.note.note-info', 'An auth profile gets the Bearer token for you from an OAuth2 token endpoint (grant type client_credentials or password). Choose it in the Auth tab of a folder or request and you never paste a token again: the app fetches one when needed, reuses it until shortly before it expires, and fetches a new one after a 401. The client secret or password is encrypted in the database, never shown again and never exported.'),
     el('div.env-layout', list, pane));
 
   function drawList() {
@@ -48,21 +48,39 @@ export async function openProfileManager(focusId) {
   function drawPane() {
     clear(pane);
     const p = selId === 'new' ? null : profileById(selId);
-    const f = p ? { name: p.name, token_url: p.token_url, client_id: p.client_id, grant_type: p.grant_type, scope: p.scope, client_secret: '' }
-      : { name: '', token_url: '', client_id: '', grant_type: 'client_credentials', scope: '', client_secret: '' };
+    const f = p ? { name: p.name, token_url: p.token_url, client_id: p.client_id, grant_type: p.grant_type, scope: p.scope, client_secret: '', username: p.username, password: '' }
+      : { name: '', token_url: '', client_id: '', grant_type: 'client_credentials', scope: '', client_secret: '', username: '', password: '' };
     const inp = (key, label, ph, hint) => el('label.field', el('span', label),
       el('input.input' + (key === 'name' ? '' : '.mono'), { value: f[key], placeholder: ph, spellcheck: false, 'data-field': key, onInput: (e) => { f[key] = e.target.value; } }),
       hint ? el('span.hint', hint) : '');
-    const secret = secretInput({ placeholder: p ? (p.secret_unreadable ? 'cannot decrypt: enter it again' : '•••••••• saved (type to replace)') : 'client secret',
-      onInput: (e) => { f.client_secret = e.target.value; } });
-    secret.input.setAttribute('data-field', 'client_secret');
+    const hidden = (key, saved, unreadable, label) => {
+      const s = secretInput({ placeholder: unreadable ? 'cannot decrypt: enter it again' : saved ? '•••••••• saved (type to replace)' : label,
+        onInput: (e) => { f[key] = e.target.value; } });
+      s.input.setAttribute('data-field', key);
+      return el('label.field', el('span', label), s.node,
+        el('span.hint', saved ? `Leave empty to keep the saved ${label}.` : 'Stored encrypted. It is never shown again or exported.'));
+    };
+    // only the fields of the chosen grant type are shown
+    const creds = el('div.col');
+    const drawCreds = () => {
+      clear(creds);
+      if (f.grant_type === 'password') {
+        creds.append(inp('username', 'username', 'user@example.com'),
+          hidden('password', p && p.has_password, p && p.password_unreadable, 'password'));
+      } else {
+        creds.append(hidden('client_secret', p && p.has_secret, p && p.secret_unreadable, 'client_secret'));
+      }
+    };
     const status = el('div');
     const showStatus = (node) => { clear(status); if (node) status.appendChild(node); };
     if (p) showStatus(el('div.note' + (p.token ? '.note-ok' : '.note-info'), tokenStatusText(p.token)));
 
     async function save({ quiet = false } = {}) {
       const payload = { name: f.name.trim(), token_url: f.token_url.trim(), client_id: f.client_id.trim(), grant_type: f.grant_type, scope: f.scope.trim() };
-      if (f.client_secret.trim()) payload.client_secret = f.client_secret.trim();
+      if (f.grant_type === 'password') {
+        payload.username = f.username.trim();
+        if (f.password) payload.password = f.password;
+      } else if (f.client_secret.trim()) payload.client_secret = f.client_secret.trim();
       const saved = p ? await PATCH(`/api/auth-profiles/${p.id}`, payload) : await POST('/api/auth-profiles', payload);
       await loadProfiles(); selId = saved.id; emit('profiles-changed');
       if (!quiet) toast(`Auth profile "${saved.name}" saved`, 'ok');
@@ -84,6 +102,7 @@ export async function openProfileManager(focusId) {
     }
 
     status.setAttribute('data-status', '');
+    drawCreds();
     pane.append(
       el('div.row', el('strong.grow', p ? p.name : 'New auth profile'),
         p ? el('button.btn.btn-sm.btn-danger', { onClick: async () => {
@@ -96,9 +115,9 @@ export async function openProfileManager(focusId) {
       el('div.grid2',
         inp('client_id', 'client_id', 'client id'),
         el('label.field', el('span', 'grant_type'),
-          el('select.input', { 'data-field': 'grant_type', onChange: (e) => { f.grant_type = e.target.value; } }, el('option', { value: 'client_credentials', selected: true }, 'client_credentials')))),
-      el('label.field', el('span', 'client_secret'), secret.node,
-        el('span.hint', p ? 'Leave empty to keep the saved secret.' : 'Stored encrypted. It is never shown again or exported.')),
+          el('select.input', { 'data-field': 'grant_type', onChange: (e) => { f.grant_type = e.target.value; drawCreds(); } },
+            ['client_credentials', 'password'].map((g) => el('option', { value: g, selected: f.grant_type === g }, g))))),
+      creds,
       inp('scope', 'Scope (optional)', '', 'Only if your token endpoint needs one.'),
       p && p.used_by.length ? el('div.muted', `Used by ${p.used_by.join(', ')}.`) : '',
       status,

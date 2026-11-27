@@ -551,7 +551,7 @@ def build_spec(s: Session, r: Request) -> tuple[he.RequestSpec, list[str]]:
             source = "none"  # the profile was deleted: treated as "no auth configured"
         else:
             profile = profile_spec(ap)
-            secrets.extend(x for x in (profile.client_secret,) if x and not is_pure_reference(x))
+            secrets.extend(x for x in (profile.client_secret, profile.password) if x and not is_pure_reference(x))
     return he.RequestSpec(id=r.id, name=r.name, method=r.method, url=r.url, headers=r.headers or [],
                           params=r.params or [], token_template=tmpl, token_source=source, auth_profile=profile,
                           settings=he.normalize_settings(r.settings)), secrets
@@ -567,9 +567,11 @@ def prepare_request(spec: he.RequestSpec, variables: dict[str, str], *, force_re
 # --------------------------------------------------------------------------- auth profiles
 def profile_spec(ap: AuthProfile) -> oauth.ProfileSpec:
     secret, ok = crypto.try_decrypt(ap.client_secret) if ap.client_secret else ("", True)
+    password, pw_ok = crypto.try_decrypt(ap.password) if ap.password else ("", True)
     return oauth.ProfileSpec(id=ap.id, name=ap.name, token_url=ap.token_url or "", client_id=ap.client_id or "",
                              client_secret=secret, grant_type=ap.grant_type or "client_credentials",
-                             scope=ap.scope or "", secret_unreadable=not ok)
+                             scope=ap.scope or "", secret_unreadable=not ok,
+                             username=ap.username or "", password=password, password_unreadable=not pw_ok)
 
 
 def profile_users(s: Session, pid: int) -> list[str]:
@@ -585,13 +587,13 @@ def profile_users(s: Session, pid: int) -> list[str]:
 
 
 def profile_dict(s: Session, ap: AuthProfile) -> dict:
-    """Profile for the UI: the client secret is never sent back."""
-    secret_ok = True
-    if ap.client_secret:
-        _, secret_ok = crypto.try_decrypt(ap.client_secret)
+    """Profile for the UI: the client secret and password are never sent back."""
+    secret_ok = crypto.try_decrypt(ap.client_secret)[1] if ap.client_secret else True
+    password_ok = crypto.try_decrypt(ap.password)[1] if ap.password else True
     return {"id": ap.id, "name": ap.name, "token_url": ap.token_url or "", "client_id": ap.client_id or "",
             "grant_type": ap.grant_type or "client_credentials", "scope": ap.scope or "",
             "has_secret": bool(ap.client_secret), "secret_unreadable": not secret_ok,
+            "username": ap.username or "", "has_password": bool(ap.password), "password_unreadable": not password_ok,
             "used_by": profile_users(s, ap.id),
             "token": oauth.cached_status(ap.id)}
 
@@ -629,22 +631,36 @@ def _apply_profile(s: Session, ap: AuthProfile, data: dict) -> None:
     if "grant_type" in data:
         gt = (data.get("grant_type") or "client_credentials").strip()
         if gt not in oauth.GRANT_TYPES:
-            raise Invalid("grant_type must be client_credentials")
+            raise Invalid(f"grant_type must be one of {', '.join(oauth.GRANT_TYPES)}")
         ap.grant_type = gt
     if "scope" in data:
         ap.scope = (data.get("scope") or "").strip()[:500]
+    if "username" in data:
+        ap.username = (data.get("username") or "").strip()[:500]
     secret = data.get("client_secret")
     if isinstance(secret, str) and secret.strip():  # empty / missing = keep the saved secret
         ap.client_secret = crypto.encrypt(secret.strip())
+    password = data.get("password")
+    if isinstance(password, str) and password:      # empty / missing = keep the saved password
+        ap.password = crypto.encrypt(password)
+    # only the credentials of the chosen grant type are kept
+    if ap.grant_type == "password":
+        ap.client_secret = None
+        if not ap.username:
+            raise Invalid("username is required for the password grant")
+        if not ap.password:
+            raise Invalid("password is required for the password grant")
+    else:
+        ap.username, ap.password = "", None
+        if not ap.client_secret:
+            raise Invalid("client_secret is required")
 
 
 def create_profile(s: Session, data: dict) -> AuthProfile:
     data = {"grant_type": "client_credentials", **data}
     for k in ("name", "token_url", "client_id"):
         data.setdefault(k, "")
-    if not (data.get("client_secret") or "").strip():
-        raise Invalid("client_secret is required")
-    ap = AuthProfile(name="", token_url="", client_id="", grant_type="client_credentials", scope="")
+    ap = AuthProfile(name="", token_url="", client_id="", grant_type="client_credentials", scope="", username="")
     _apply_profile(s, ap, data)
     s.add(ap)
     s.flush()
