@@ -19,10 +19,25 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _database_url() -> str:
+    """DATABASE_URL, or, when DB_HOST is set (docker compose sets it for the app container), a URL built
+    from MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE, so the password needs no URL-encoding."""
+    host = os.environ.get("DB_HOST", "").strip()
+    if not host:
+        return os.environ.get("DATABASE_URL", "").strip()
+    from sqlalchemy.engine import URL
+    return URL.create("mysql+pymysql", username=os.environ.get("MYSQL_USER", ""),
+                      password=os.environ.get("MYSQL_PASSWORD", ""), host=host, port=_int("DB_PORT", 3306),
+                      database=os.environ.get("MYSQL_DATABASE", "").strip() or "bulk_runner",
+                      query={"charset": "utf8mb4"}).render_as_string(hide_password=False)
+
+
 @dataclass
 class Settings:
-    database_url: str = field(default_factory=lambda: os.environ.get("DATABASE_URL", "").strip())
-    host: str = "127.0.0.1"  # never configurable: local use only
+    database_url: str = field(default_factory=_database_url)
+    # Local use only. Only the Docker image sets APP_BIND_HOST=0.0.0.0, because inside a container the
+    # app must listen on the container's network; docker compose still publishes the port on 127.0.0.1 only.
+    host: str = field(default_factory=lambda: os.environ.get("APP_BIND_HOST", "").strip() or "127.0.0.1")
     port: int = field(default_factory=lambda: _int("APP_PORT", 8765))
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("BULK_RUNNER_DATA_DIR") or ROOT / "data"))
     script_timeout_s: int = field(default_factory=lambda: _int("SCRIPT_TIMEOUT_SECONDS", 60))

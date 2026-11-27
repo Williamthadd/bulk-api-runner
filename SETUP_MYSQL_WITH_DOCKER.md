@@ -1,13 +1,15 @@
-# Set up MySQL in Docker for Bulk API Runner
+# Set up Bulk API Runner (MySQL + app) in Docker
 
-> **Context for an AI assistant.** Use this file as the full brief. Your job: start a MySQL 8.4 container with `docker compose`, then fill in the `.env` file in the project root so the app can connect. Follow the steps in order. Ask the user before doing anything outside this project folder.
+> **Context for an AI assistant.** Use this file as the full brief. Your job: fill in the `.env` file in the project root, then start MySQL 8.4 and the app with `docker compose`. The user does not need Python. Follow the steps in order. Ask the user before doing anything outside this project folder.
 
 ## What the project expects
 
-- `docker-compose.yml` in the project root defines two MySQL 8.4 services:
+- `docker-compose.yml` in the project root defines three services:
+  - `app`: the web app, built from the `Dockerfile`, published on `127.0.0.1:${APP_PORT}` (default `8765`). It starts after `db` is healthy and reaches MySQL by the service name `db`.
   - `db`: the main database, exposed on `127.0.0.1:${MYSQL_PORT}` (default `3307`).
   - `db-test`: a throw-away database for pytest, only started with `--profile test`, on `127.0.0.1:${MYSQL_TEST_PORT}` (default `3308`).
-- The app itself runs on the host with `python run.py`. Only MySQL runs in Docker.
+- The `./data` folder is mounted into the app container. It holds the encryption key (`data/secret.key`) and uploads. Never delete it.
+- Developers can still run only `db` in Docker and the app with `python run.py`. That path needs Python 3.11+ and `DATABASE_URL`.
 - `.env` is read by Docker Compose and by the app. It is git-ignored. Never commit it, and never print its secret values in chat or logs.
 - `.env.example` lists every key. Copy it to `.env` if `.env` does not exist yet.
 
@@ -20,12 +22,13 @@
 | `MYSQL_USER` | A non-root name, for example `bulk_runner` | Required by compose. The app must use this user, not root. |
 | `MYSQL_PASSWORD` | A strong random password | Required by compose. |
 | `MYSQL_PORT` | `3307` | Host port. Change it only if 3307 is taken. |
-| `DATABASE_URL` | `mysql+pymysql://<MYSQL_USER>:<MYSQL_PASSWORD>@127.0.0.1:<MYSQL_PORT>/<MYSQL_DATABASE>?charset=utf8mb4` | Must match the values above exactly. |
+| `DATABASE_URL` | `mysql+pymysql://<MYSQL_USER>:<MYSQL_PASSWORD>@127.0.0.1:<MYSQL_PORT>/<MYSQL_DATABASE>?charset=utf8mb4` | Only used by `python run.py`; the Docker app ignores it. Fill it anyway so both ways work. Must match the values above exactly. |
+| `APP_PORT` | `8765` | Port of the web app. Change it only if 8765 is taken. |
 | `MYSQL_TEST_DATABASE` | `bulk_runner_test` | Optional. Only for tests. |
 | `MYSQL_TEST_PORT` | `3308` | Optional. Only for tests. |
 | `TEST_DATABASE_URL` | `mysql+pymysql://<MYSQL_USER>:<MYSQL_PASSWORD>@127.0.0.1:<MYSQL_TEST_PORT>/bulk_runner_test?charset=utf8mb4` | Optional. Only for tests. The user must be the same `MYSQL_USER`, because compose grants it on the test database too. |
 
-Leave the optional app settings (`APP_PORT`, `SCRIPT_TIMEOUT_SECONDS`, and the others) as they are in `.env.example`.
+Leave the other optional app settings (`SCRIPT_TIMEOUT_SECONDS`, and the others) as they are in `.env.example`.
 
 ### Password rules
 
@@ -42,12 +45,14 @@ Leave the optional app settings (`APP_PORT`, `SCRIPT_TIMEOUT_SECONDS`, and the o
    - If `.env` exists, keep its existing values unless the user asks to change them.
    - Fill `MYSQL_ROOT_PASSWORD`, `MYSQL_USER`, `MYSQL_PASSWORD`, `DATABASE_URL`, and (optionally) the test values, following the table above.
 
-3. **Start MySQL.** From the project root, run:
+3. **Start MySQL and the app.** From the project root, run:
    ```bash
-   docker compose up -d db
+   mkdir -p data                  # only needed on Linux, harmless elsewhere
+   docker compose up -d --build
    ```
+   The first build downloads the Python image and installs the packages, which takes a few minutes.
 
-4. **Wait until it is healthy.** Run `docker compose ps db` and wait for `healthy` (this can take up to about 30 seconds on first start). If it stays `unhealthy` or exits, run `docker compose logs db --tail 50` and report the error.
+4. **Wait until both are healthy.** Run `docker compose ps` and wait for `healthy` on `db` and `app` (up to about a minute on first start). If one stays `unhealthy` or exits, run `docker compose logs db --tail 50` or `docker compose logs app --tail 50` and report the error.
 
 5. **Check the login.** Run:
    ```bash
@@ -55,11 +60,12 @@ Leave the optional app settings (`APP_PORT`, `SCRIPT_TIMEOUT_SECONDS`, and the o
    ```
    Run it so that the shell reads the values from `.env` (for example `set -a; . ./.env; set +a` first). Do not print the password. If you see `Access denied`, see the troubleshooting section.
 
-6. **Start the app.** Run `python run.py`. The app applies the migrations (`alembic upgrade head`) and loads the seed collection on first start. It then prints the address it runs on, normally `http://127.0.0.1:8765`.
+6. **Open the app.** The app container applies the migrations (`alembic upgrade head`) and loads the seed collection on first start. `docker compose logs app` shows `Bulk API Runner is running at http://127.0.0.1:8765`. Open that address in the browser.
 
-7. **Optional: test database.** Run `docker compose --profile test up -d db-test`, then `pytest`.
-
-8. **Report back.** Tell the user the container is healthy, the app is running, and which port is used. Do not repeat any password.
+7. **Report back.** Tell the user both containers are healthy, the app is running, and which port is used. Do not repeat any password. Tell them the day-to-day commands:
+   - stop: `docker compose stop` (data is kept)
+   - start again: `docker compose up -d`
+   - after pulling new code: `docker compose up -d --build`
 
 ## Troubleshooting
 
@@ -72,7 +78,9 @@ Leave the optional app settings (`APP_PORT`, `SCRIPT_TIMEOUT_SECONDS`, and the o
 - **`Unknown database`.** `MYSQL_DATABASE` in `.env` does not match the database name in `DATABASE_URL`.
 - **`Cannot reach MySQL`.** The container is not running or not healthy. Check `docker compose ps`. Also check that `MYSQL_PORT` in `.env` matches the port in `DATABASE_URL`.
 - **Required variable missing.** Compose stops with `Set ... in .env`. Fill in the named key.
-- **Port already in use.** Change `MYSQL_PORT` to another free port (for example `3317`) and update `DATABASE_URL` to match.
+- **Port already in use.** For MySQL, change `MYSQL_PORT` to another free port (for example `3317`) and update `DATABASE_URL` to match. For the app, change `APP_PORT` (for example `8775`); a copy of the app started with `python run.py` also uses 8765, so stop that first.
+- **App says `Cannot write to the data folder`.** On Linux, run `sudo chown -R 1000:1000 data` in the project folder, then `docker compose up -d`.
+- **A request cannot reach a service on the user's own computer.** Inside the container `127.0.0.1` is the container itself. Use `http://host.docker.internal:<port>` instead, and the service must listen on all interfaces.
 
 ## Rules
 

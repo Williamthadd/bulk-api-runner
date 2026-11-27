@@ -11,15 +11,44 @@ Business logic is not hard-coded per endpoint. Each request stores its own scrip
 - REST/JSON only: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`. Raw JSON bodies only.
 - Auth: **Bearer Token**. Either you paste a token, or an **auth profile** (OAuth2 client credentials or password grant) fetches and
   refreshes it for you.
-- Runs on your machine at `http://127.0.0.1:8765`. The data lives in MySQL 8.4 in Docker.
+- Runs on your machine at `http://127.0.0.1:8765`, fully in Docker or with Python. The data lives in MySQL 8.4 in Docker.
 
 > **Not a security sandbox.** Scripts run as a normal Python process with *your* user's privileges
 > (in a separate subprocess with a timeout). Only run scripts you trust. The app is meant to be used
-> locally by trusted people. It listens on `127.0.0.1` only, and so does the MySQL port.
+> locally by trusted people. It is reachable on `127.0.0.1` only, and so is the MySQL port.
 
 ---
 
 ## Quick start
+
+### Option A: everything in Docker (no Python needed)
+
+Requirements: **Docker** only (Docker Desktop on Mac/Windows).
+
+```bash
+cp .env.example .env            # Windows (PowerShell): Copy-Item .env.example .env
+#   -> fill in MYSQL_ROOT_PASSWORD, MYSQL_USER and MYSQL_PASSWORD (DATABASE_URL is not needed here)
+docker compose up -d --build    # builds the app image, starts MySQL + the app
+```
+
+Open **http://127.0.0.1:8765**. The first build takes a few minutes; later starts take seconds.
+
+| Task | Command |
+|---|---|
+| See the app's output (or why it does not start) | `docker compose logs -f app` |
+| Stop everything (data is kept) | `docker compose stop` |
+| Start again | `docker compose up -d` (Docker Desktop also restarts both containers by itself when it starts) |
+| After pulling new code | `docker compose up -d --build` |
+
+- The encryption key and uploads stay in the `./data` folder of this project (mounted into the container), so
+  Option A and Option B share them and can be switched freely. Run only one of them at a time: both use port 8765.
+- Ports are published on `127.0.0.1` only, as before.
+- On **Linux**, run `mkdir -p data` before the first start, so the folder belongs to you and not to root.
+- Inside the container, `127.0.0.1` means the container itself. To reach a service on your own computer from a
+  request, use `http://host.docker.internal:<port>` (Docker Desktop), and that service must listen on all
+  interfaces, not only on `127.0.0.1`.
+
+### Option B: the app with Python, MySQL in Docker (for development)
 
 Requirements: **Python 3.11+** and **Docker** (Docker Desktop on Mac/Windows).
 
@@ -234,8 +263,8 @@ change them inside MySQL too or start from a fresh volume.
 |---|---|---|
 | `MYSQL_ROOT_PASSWORD`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE` | (none) / `bulk_runner` | used by `docker compose` to create the DB and a dedicated app user |
 | `MYSQL_PORT` | `3307` | published on `127.0.0.1` only |
-| `DATABASE_URL` | (none) | `mysql+pymysql://user:pass@127.0.0.1:3307/bulk_runner?charset=utf8mb4` |
-| `APP_PORT` | `8765` | the app always binds `127.0.0.1` |
+| `DATABASE_URL` | (none) | `mysql+pymysql://user:pass@127.0.0.1:3307/bulk_runner?charset=utf8mb4`; only for `python run.py` (in Docker the app builds it from `MYSQL_*`) |
+| `APP_PORT` | `8765` | published on `127.0.0.1` only (`python run.py` binds `127.0.0.1`; the container listens on its own network) |
 | `SCRIPT_TIMEOUT_SECONDS` | `60` | per request override in Settings |
 | `SCRIPT_MEMORY_LIMIT_MB` | `1024` | enforced on Linux only |
 | `UPLOAD_MAX_MB` / `UPLOAD_TTL_HOURS` | `10` / `24` | |
@@ -250,6 +279,9 @@ change them inside MySQL too or start from a fresh volume.
 ```bash
 python devtools/fake_eams.py --port 8899 --expire-after 3 --fail-503 1
 ```
+
+When the app runs in Docker, start the fake server inside the app container instead, so `127.0.0.1:8899` points
+to it: `docker compose exec -d app python devtools/fake_eams.py --port 8899` (it stops when the container restarts).
 
 Create an environment with `base_url = http://127.0.0.1:8899` and any `bearer_token`. `--expire-after N` makes the first
 token return 401 after N calls (to try the pause/resume flow). `--fail-503 K` makes the first K bulk calls return
@@ -287,6 +319,8 @@ API: HTTP tests use a fake local server.
 
 ```
 run.py                  start-up: wait for DB, migrate, seed, serve on 127.0.0.1
+Dockerfile              the app image (docker compose builds it; .dockerignore keeps .env and data/ out)
+docker-compose.yml      app + MySQL (+ db-test for pytest)
 app/config.py           settings from .env
 app/db.py, models.py    SQLAlchemy 2.x (pool_pre_ping), Alembic helpers
 app/crypto.py           Fernet encryption of secrets, key in data/secret.key

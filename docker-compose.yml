@@ -1,6 +1,39 @@
-# Bulk API Runner - MySQL for local use.
-# The app itself runs on the host (`python run.py`); only the database is containerised.
+# Bulk API Runner, fully in Docker:   docker compose up -d --build   ->   http://127.0.0.1:8765
+# (Developers can still run only the database with `docker compose up -d db` and the app with `python run.py`.)
 services:
+  app:
+    build: .
+    image: bulk-runner-app
+    restart: unless-stopped
+    init: true                      # reaps the script subprocesses
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # the app reaches MySQL by its service name; the URL is built from these, so DATABASE_URL is not used here
+      DB_HOST: db
+      DB_PORT: "3306"
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-bulk_runner}
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER in .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      APP_PORT: ${APP_PORT:-8765}
+      SCRIPT_TIMEOUT_SECONDS: ${SCRIPT_TIMEOUT_SECONDS:-60}
+      SCRIPT_MEMORY_LIMIT_MB: ${SCRIPT_MEMORY_LIMIT_MB:-1024}
+      UPLOAD_MAX_MB: ${UPLOAD_MAX_MB:-10}
+      UPLOAD_TTL_HOURS: ${UPLOAD_TTL_HOURS:-24}
+      RETENTION_MAX_RUNS: ${RETENTION_MAX_RUNS:-20}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8765}:${APP_PORT:-8765}"   # localhost only
+    volumes:
+      - ./data:/app/data            # encryption key (secret.key) + uploads; same folder `python run.py` uses
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('APP_PORT','8765'), timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
   db:
     image: mysql:8.4
     restart: unless-stopped

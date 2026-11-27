@@ -16,10 +16,15 @@ def main() -> None:
 
     from app import crypto, db, services
 
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
     new_key = not settings.key_file.exists()
-    crypto.init()
+    try:
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+        crypto.init()
+    except PermissionError as e:
+        sys.exit(f"Cannot write to the data folder {settings.data_dir}: {e.strerror}. "
+                 "In Docker on Linux, create ./data yourself before `docker compose up` "
+                 "(or `sudo chown -R 1000:1000 data`).")
     if new_key:
         print(f"Generated a new encryption key at {settings.key_file} (keep it; secrets cannot be read without it).")
 
@@ -46,7 +51,9 @@ def main() -> None:
 
     import uvicorn
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    print(f"\n  Bulk API Runner is running at http://{settings.host}:{settings.port}\n")
+    # in Docker the app listens on 0.0.0.0 inside the container, but is published on 127.0.0.1 only
+    shown = "127.0.0.1" if settings.host == "0.0.0.0" else settings.host
+    print(f"\n  Bulk API Runner is running at http://{shown}:{settings.port}\n")
     uvicorn.run("app.main:app", host=settings.host, port=settings.port, log_level="warning",
                 timeout_graceful_shutdown=3)
 

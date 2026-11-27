@@ -1,0 +1,9 @@
+# never put secrets or local state into the image
+.env
+data/
+*.key
+.git/
+.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
