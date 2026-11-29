@@ -3,7 +3,7 @@ from datetime import date, datetime, time
 import openpyxl
 import pytest
 
-from app.xlsx_loader import XlsxError, detect_types, list_sheets, load_rows, preview
+from app.xlsx_loader import XlsxError, detect_types, list_sheets, load_rows, preview, read_csv
 from tests.helpers import EMPLOYEE_XLSX, SCHEDULE_XLSX, WAREHOUSE_XLSX
 
 
@@ -80,3 +80,50 @@ def test_preview_header_row_beyond_end_falls_back_to_1(book):
     assert preview(str(book), "second", header_row=2)["header_row_reset_from"] is None
     # formatted-but-empty rows below the data count as "beyond the end" too
     assert preview(str(EMPLOYEE_XLSX), None, 100)["header_row_reset_from"] == 100
+
+
+def _csv(tmp_path, data: bytes, name="t.csv"):
+    p = tmp_path / name
+    p.write_bytes(data)
+    return p
+
+
+def test_csv_text_values_empty_cells_none_and_empty_rows_skipped(tmp_path):
+    p = _csv(tmp_path, b'name,qty,note,name\r\n"Smith, J",007,,dup\r\n,,,\r\n"multi\nline",1.50,  ,x\r\n')
+    cols, rows = load_rows(str(p), sheet="ignored for csv")
+    assert cols == ["name", "qty", "note", "name_2"]
+    assert rows[0] == {"name": "Smith, J", "qty": "007", "note": None, "name_2": "dup", "_row": 2}
+    assert rows[1]["name"] == "multi\nline" and rows[1]["qty"] == "1.50" and rows[1]["_row"] == 4
+    assert list_sheets(str(p)) == []
+
+
+@pytest.mark.parametrize("data, delimiter, encoding", [
+    ("a;b\n1;2\n".encode("utf-8-sig"), ";", "utf-8"),
+    ("a\tb\n1\t2\n".encode(), "\t", "utf-8"),
+    ("a|b\n1|2\n".encode(), "|", "utf-8"),
+    ("caf\u00e9;b\n1;2\n".encode("cp1252"), ";", "windows-1252"),
+    ("a,b\n1,2\n".encode("utf-16"), ",", "utf-16"),
+    ('"x;y",b\n1,2\n'.encode(), ",", "utf-8"),          # a ; inside quotes does not count
+    ("sep=;\na,b;c\n1,5;2\n".encode(), ";", "utf-8"),   # Excel's sep= line
+])
+def test_csv_delimiter_and_encoding(tmp_path, data, delimiter, encoding):
+    p = _csv(tmp_path, data)
+    assert read_csv(p)[1] == {"delimiter": delimiter, "encoding": encoding}
+    cols, rows = load_rows(str(p))
+    assert len(cols) == 2 and len(rows) == 1
+
+
+def test_csv_preview_and_header_row(tmp_path):
+    p = _csv(tmp_path, b"title\nk,v\n1,one\n")
+    assert load_rows(str(p), header_row=2) == (["k", "v"], [{"k": "1", "v": "one", "_row": 3}])
+    pv = preview(str(p), None, 9)
+    assert pv["format"] == "csv" and pv["sheet"] is None and pv["sheets"] == []
+    assert pv["header_row"] == 1 and pv["header_row_reset_from"] == 9 and pv["types"]["title"] == "text"
+    assert preview(str(EMPLOYEE_XLSX))["format"] == "xlsx"
+
+
+def test_csv_rejects_workbooks_and_binary(tmp_path):
+    with pytest.raises(XlsxError, match="Excel workbook with a .csv name"):
+        load_rows(str(_csv(tmp_path, EMPLOYEE_XLSX.read_bytes())))
+    with pytest.raises(XlsxError, match="does not look like a CSV"):
+        load_rows(str(_csv(tmp_path, b"a,b\n\x00\x01,2\n", "bin.csv")))

@@ -1,8 +1,15 @@
-"""Read an xlsx sheet into a list of dicts, keeping native openpyxl value types."""
+"""Read an xlsx sheet or a CSV file into a list of dicts.
+
+xlsx keeps the native openpyxl value types. CSV has no types: every value is text, and an empty cell is None.
+"""
 from __future__ import annotations
 
+import codecs
+import csv
+import io
 from collections import Counter
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 
 from openpyxl import load_workbook
@@ -31,7 +38,66 @@ def _open(path: str):
         raise XlsxError(f"Cannot open workbook: {e}") from e
 
 
+CSV_DELIMITERS = (",", ";", "\t", "|")
+
+
+def is_csv(path: str | Path) -> bool:
+    return str(path).lower().endswith(".csv")
+
+
+def _decode(raw: bytes) -> tuple[str, str]:
+    """(text, encoding). UTF-8 (with or without BOM, as Excel's "CSV UTF-8"), UTF-16 with BOM, else Windows-1252."""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16"), "utf-16"
+    try:
+        return raw.decode("utf-8-sig"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp1252"), "windows-1252"
+    except UnicodeDecodeError:
+        return raw.decode("latin-1"), "latin-1"
+
+
+def _sniff_delimiter(text: str) -> str:
+    """The candidate that appears most often (outside quotes) in the first non-empty line; ',' by default."""
+    for line in text.splitlines():
+        if line.strip():
+            counts, quoted = Counter(), False
+            for ch in line:
+                if ch == '"':
+                    quoted = not quoted
+                elif not quoted and ch in CSV_DELIMITERS:
+                    counts[ch] += 1
+            return counts.most_common(1)[0][0] if counts else ","
+    return ","
+
+
+def read_csv(path: str | Path) -> tuple[list[tuple], dict]:
+    """(records, info). info = {"delimiter", "encoding"}. Excel's optional first line `sep=;` is honoured."""
+    raw = Path(path).read_bytes()
+    if raw[:2] == b"PK":
+        raise XlsxError("This is an Excel workbook with a .csv name. Save it as .csv from Excel, or upload it as .xlsx")
+    text, encoding = _decode(raw)
+    if "\x00" in text:
+        raise XlsxError("This does not look like a CSV text file")
+    first, nl, rest = text.partition("\n")
+    marker = first.strip()
+    if marker.lower().startswith("sep=") and len(marker) == 5:
+        delimiter, text = marker[4], rest
+    else:
+        delimiter = _sniff_delimiter(text)
+    try:
+        records = [tuple(None if v == "" else v for v in rec)
+                   for rec in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)]
+    except csv.Error as e:
+        raise XlsxError(f"Cannot read the CSV file: {e}") from e
+    return records, {"delimiter": delimiter, "encoding": encoding}
+
+
 def list_sheets(path: str) -> list[str]:
+    if is_csv(path):
+        return []   # a CSV file has no sheets
     wb = _open(path)
     try:
         return list(wb.sheetnames)
@@ -53,41 +119,54 @@ def _headers(raw: tuple) -> list[str | None]:
 
 
 def load_rows(path: str, sheet: str | None = None, header_row: int = 1) -> tuple[list[str], list[dict]]:
-    """Return (columns, rows). Each row dict has the header texts as keys plus `_row` (Excel row number).
+    """Return (columns, rows). Each row dict has the header texts as keys plus `_row` (Excel row number,
+    or the record number in a CSV file).
 
     - Header texts are stripped; duplicate headers get a `_2`, `_3` suffix.
     - Columns without a header are only kept if they contain data (named `column_<LETTER>`).
     - Completely empty rows are skipped.
+    - CSV files have no sheets: `sheet` is ignored.
     """
     if header_row < 1:
         raise XlsxError("header row must be >= 1")
-    wb = _open(path)
-    try:
-        if sheet:
-            if sheet not in wb.sheetnames:
-                raise XlsxError(f"Sheet '{sheet}' not found. Available: {', '.join(wb.sheetnames)}")
-            ws = wb[sheet]
-        else:
-            ws = wb.worksheets[0]
-        header: tuple | None = None
-        data: list[tuple[int, tuple]] = []
-        last_row = 0   # last row that has any value (sheets often have formatted but empty rows below)
-        for rnum, values in enumerate(ws.iter_rows(values_only=True), start=1):
-            if not all(_is_empty(v) for v in values):
-                last_row = rnum
-            if rnum < header_row:
-                continue
-            if rnum == header_row:
-                header = values
-                continue
-            if all(_is_empty(v) for v in values):
-                continue
-            data.append((rnum, values))
-    finally:
-        wb.close()
+    if is_csv(path):
+        header, data = _collect(read_csv(path)[0], header_row)
+    else:
+        wb = _open(path)
+        try:
+            if sheet:
+                if sheet not in wb.sheetnames:
+                    raise XlsxError(f"Sheet '{sheet}' not found. Available: {', '.join(wb.sheetnames)}")
+                ws = wb[sheet]
+            else:
+                ws = wb.worksheets[0]
+            header, data = _collect(ws.iter_rows(values_only=True), header_row)
+        finally:
+            wb.close()
+    return _build(header, data)
+
+
+def _collect(records, header_row: int) -> tuple[tuple, list[tuple[int, tuple]]]:
+    header: tuple | None = None
+    data: list[tuple[int, tuple]] = []
+    last_row = 0   # last row that has any value (sheets often have formatted but empty rows below)
+    for rnum, values in enumerate(records, start=1):
+        if not all(_is_empty(v) for v in values):
+            last_row = rnum
+        if rnum < header_row:
+            continue
+        if rnum == header_row:
+            header = tuple(values)
+            continue
+        if all(_is_empty(v) for v in values):
+            continue
+        data.append((rnum, tuple(values)))
     if header is None or header_row > last_row:
         raise HeaderRowBeyondEnd(header_row, last_row)
+    return header, data
 
+
+def _build(header: tuple, data: list[tuple[int, tuple]]) -> tuple[list[str], list[dict]]:
     width = max([len(header)] + [len(v) for _, v in data]) if data else len(header)
     names = _headers(tuple(header) + (None,) * (width - len(header)))
     for i, n in enumerate(names):
@@ -163,7 +242,7 @@ def display_value(v: Any) -> Any:
 
 
 def preview(path: str, sheet: str | None = None, header_row: int = 1, limit: int = 50) -> dict:
-    """Preview of the sheet. A header row beyond the end of the sheet falls back to row 1;
+    """Preview of the sheet (or CSV file). A header row beyond the end of the sheet falls back to row 1;
     `header_row_reset_from` then holds the row that was asked for."""
     sheets = list_sheets(path)
     reset_from = None
@@ -174,7 +253,10 @@ def preview(path: str, sheet: str | None = None, header_row: int = 1, limit: int
             raise
         reset_from, header_row = header_row, 1
         columns, rows = load_rows(path, sheet, header_row)
+    csv_info = read_csv(path)[1] if is_csv(path) else None
     return {
+        "format": "csv" if csv_info else "xlsx",
+        "csv": csv_info,                 # {"delimiter", "encoding"} for CSV files
         "sheets": sheets,
         "sheet": sheet or (sheets[0] if sheets else None),
         "header_row": header_row,

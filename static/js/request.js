@@ -266,9 +266,9 @@ function renderParams() {
 function renderData() {
   const p = clear(R.panels.Data);
   const { m, req } = R;
-  const fileInp = el('input', { type: 'file', accept: '.xlsx,.xlsm', hidden: true, onChange: (e) => e.target.files[0] && upload(e.target.files[0]) });
+  const fileInp = el('input', { type: 'file', accept: '.xlsx,.xlsm,.csv', hidden: true, onChange: (e) => e.target.files[0] && upload(e.target.files[0]) });
   const dz = el('div.dropzone',
-    el('div', el('strong', 'Drop an .xlsx file here'), ' or ', el('button.btn.btn-sm', { onClick: () => fileInp.click() }, 'Choose file'),
+    el('div', el('strong', 'Drop an .xlsx or .csv file here'), ' or ', el('button.btn.btn-sm', { onClick: () => fileInp.click() }, 'Choose file'),
       req.data_source.sample_file ? [' or ', el('button.btn.btn-sm', { onClick: useSample }, `Use sample (${req.data_source.sample_file.split('/').pop()})`)] : ''),
     el('div.muted', { style: { marginTop: '4px' } }, 'Max 10 MB. Uploaded files are kept locally for 24 hours.'), fileInp);
   dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
@@ -280,13 +280,16 @@ function renderData() {
     return;
   }
   const pv = m.preview;
+  const isCsv = pv ? pv.format === 'csv' : /\.csv$/i.test(m.upload.name);
   const sheetSel = el('select.input', { onChange: (e) => changeSource({ sheet: e.target.value }) },
     (pv ? pv.sheets : [req.data_source.sheet || '']).map((s) => el('option', { value: s, selected: pv && s === pv.sheet }, s)));
   const hdrInp = el('input.input', { type: 'number', min: 1, value: req.data_source.header_row || 1, style: { width: '80px' },
     onChange: (e) => changeSource({ header_row: Math.max(1, parseInt(e.target.value, 10) || 1) }) });
   p.appendChild(el('div.card.row.wrap',
     el('div.grow', el('strong', m.upload.name), el('span.muted', `  ${(m.upload.size / 1024).toFixed(1)} KB, uploaded ${fmtTime(m.upload.created_at, true)}`)),
-    el('label.row', el('span', 'Sheet'), sheetSel),
+    isCsv ? el('span.muted', { title: 'CSV has no sheets. Values reach the script as text; empty cells as None.' },
+      pv && pv.csv ? `CSV, delimiter ${pv.csv.delimiter === '\t' ? 'tab' : `"${pv.csv.delimiter}"`}, ${pv.csv.encoding}` : 'CSV')
+      : el('label.row', el('span', 'Sheet'), sheetSel),
     el('label.row', el('span', 'Header row'), hdrInp)));
   if (!pv) { p.appendChild(el('div.muted', 'Loading preview…')); loadPreview(); return; }
   p.appendChild(el('div.muted', `${pv.total_rows} data row(s) (empty rows skipped). Showing the first ${Math.min(50, pv.total_rows)}.`));
@@ -308,11 +311,13 @@ async function useSample() {
 function headerRowReset(pv) {
   if (!pv.header_row_reset_from) return;
   R.req.data_source = { ...R.req.data_source, header_row: pv.header_row };
-  toast(`Header row ${pv.header_row_reset_from} is beyond the end of this sheet, so it was set back to ${pv.header_row}.`, 'warn');
+  toast(`Header row ${pv.header_row_reset_from} is beyond the end of this file, so it was set back to ${pv.header_row}.`, 'warn');
 }
 function afterUpload(res) {
   R.m.upload = res.upload; R.m.preview = res.preview;
-  R.req.data_source = { ...R.req.data_source, sheet: res.preview.sheet === res.preview.sheets[0] && !R.req.data_source.sheet ? null : res.preview.sheet };
+  if (res.preview.format !== 'csv') {   // a CSV file has no sheets: keep the saved sheet for the next xlsx
+    R.req.data_source = { ...R.req.data_source, sheet: res.preview.sheet === res.preview.sheets[0] && !R.req.data_source.sheet ? null : res.preview.sheet };
+  }
   headerRowReset(res.preview);
   toast(`Loaded ${res.upload.name}: ${res.preview.total_rows} rows`, 'ok');
   renderData(); refreshMeta();

@@ -260,8 +260,52 @@ def test_upload_limits(client):
     c, rid = client, client.req["Employee - create"]
     big = b"PK" + b"0" * (10 * 1024 * 1024)
     assert c.post(f"/api/requests/{rid}/upload", files={"file": ("big.xlsx", big)}).status_code == 413
-    r = c.post(f"/api/requests/{rid}/upload", files={"file": ("x.csv", b"a,b\n")})
-    assert r.status_code == 400 and "xlsx" in r.json()["detail"]
+    r = c.post(f"/api/requests/{rid}/upload", files={"file": ("x.txt", b"a,b\n")})
+    assert r.status_code == 400 and r.json()["detail"] == "Only .xlsx and .csv files are supported"
+    r = c.post(f"/api/requests/{rid}/upload", files={"file": ("x.csv", b" \r\n")})
+    assert r.status_code == 400 and "empty" in r.json()["detail"]
+    r = c.post(f"/api/requests/{rid}/upload", files={"file": ("renamed.csv", EMPLOYEE_XLSX.read_bytes())})
+    assert r.status_code == 400 and "Excel workbook with a .csv name" in r.json()["detail"]
+
+
+def test_csv_upload_bulk_schedule_end_to_end(client):
+    c, rid = client, client.req["Attendance - bulk schedule"]
+    set_token(c, "tok-123456")
+    csv_text = ("email,warehouse,date,start_time,end_time\r\n"
+                "A@x.com,\"Gudang, Satu\",2026-03-01,09:00,18:00\r\n"
+                ",,,,\r\n"
+                "a@x.com,\"Gudang, Satu\",2026-03-02,09:00:00,17:30\r\n"
+                "b@x.com,WH 2,2026-03-01,08:00,16:00\r\n")
+    up = c.post(f"/api/requests/{rid}/upload",
+                files={"file": ("schedule.csv", csv_text.encode("utf-8-sig"))}).json()
+    pv = up["preview"]
+    assert pv["format"] == "csv" and pv["csv"] == {"delimiter": ",", "encoding": "utf-8"} and pv["sheets"] == []
+    assert pv["columns"] == ["email", "warehouse", "date", "start_time", "end_time"] and pv["total_rows"] == 3
+    assert set(pv["types"].values()) == {"text"}          # CSV values reach the script as text
+    dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
+    assert dr["ok"], dr
+    body = dr["items"][0]["body"]
+    assert body[0] == {"email": "a@x.com", "warehouse_name": "Gudang, Satu", "schedules": [
+        {"date": "2026-03-01", "scheduled_time_end": "2026-03-01 18:00:00",
+         "scheduled_time_start": "2026-03-01 09:00:00", "status": "off"},
+        {"date": "2026-03-02", "scheduled_time_end": "2026-03-02 17:30:00",
+         "scheduled_time_start": "2026-03-02 09:00:00", "status": "off"}]}
+    run = c.post(f"/api/requests/{rid}/send", json={"mode": "send", "fingerprint": dr["fingerprint"]}).json()
+    assert wait_run(c, run["id"])["run"]["success_count"] == 1
+    sent = [r for r in c.srv.requests if r["path"] == "/api/v1/attendance/schedule/bulk"][-1]
+    assert [g["email"] for g in sent["json"]] == ["a@x.com", "b@x.com"]
+
+
+def test_csv_upload_keeps_leading_zeros_for_employee_create(client):
+    c, rid = client, client.req["Employee - create"]
+    csv_text = ("employee_name;email;phone_number;warehouse;nik;moladin_employee_number\n"
+                "Budi Santoso;budi@x.com;08174949338;Gudang Satu;0171234567890123;MDI-001\n")
+    up = c.post(f"/api/requests/{rid}/upload", files={"file": ("emp.csv", csv_text.encode("cp1252"))}).json()
+    assert up["preview"]["csv"]["delimiter"] == ";"
+    dr = c.post(f"/api/requests/{rid}/dry-run", json={"upload_id": up["upload"]["id"]}).json()
+    assert dr["ok"] and not dr["warnings"] and not dr["skipped"], dr
+    b = dr["items"][0]["body"]
+    assert (b["phone_number"], b["nik"], b["moladin_employee_number"]) == ("08174949338", "0171234567890123", "MDI-001")
 
 
 def test_header_row_beyond_end_is_reset_to_1_on_upload(client):

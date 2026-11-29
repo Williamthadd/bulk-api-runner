@@ -712,11 +712,18 @@ def _uploads_dir() -> Path:
 def save_upload(s: Session, request_id: int | None, original_name: str, data: bytes) -> Upload:
     if len(data) > settings.upload_max_mb * 1024 * 1024:
         raise Invalid(f"File is larger than {settings.upload_max_mb} MB")
-    if not original_name.lower().endswith((".xlsx", ".xlsm")):
-        raise Invalid("Only .xlsx files are supported")
-    if data[:2] != b"PK":
-        raise Invalid("This does not look like an .xlsx file")
-    stored = f"{uuid.uuid4().hex}.xlsx"
+    name = original_name.lower()
+    if name.endswith(".csv"):
+        if not data.strip():
+            raise Invalid("The CSV file is empty")
+        suffix = ".csv"
+    elif name.endswith((".xlsx", ".xlsm")):
+        if data[:2] != b"PK":
+            raise Invalid("This does not look like an .xlsx file")
+        suffix = ".xlsx"
+    else:
+        raise Invalid("Only .xlsx and .csv files are supported")
+    stored = f"{uuid.uuid4().hex}{suffix}"   # the suffix tells the loader how to read it
     (_uploads_dir() / stored).write_bytes(data)
     u = Upload(request_id=request_id, original_name=Path(original_name).name[:255], stored_name=stored,
                size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
@@ -754,7 +761,7 @@ def cleanup_uploads(s: Session) -> int:
         n += 1
     known = set(s.scalars(select(Upload.stored_name)).all())
     import time as _t
-    for f in _uploads_dir().glob("*.xlsx"):
+    for f in [*_uploads_dir().glob("*.xlsx"), *_uploads_dir().glob("*.csv")]:
         if f.name not in known and _t.time() - f.stat().st_mtime > settings.upload_ttl_hours * 3600:
             f.unlink(missing_ok=True)
     return n

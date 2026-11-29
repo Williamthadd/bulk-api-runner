@@ -1,8 +1,8 @@
 # Bulk API Runner
 
-A small, local, Postman-like web app for sending **many REST requests from an Excel file**.
+A small, local, Postman-like web app for sending **many REST requests from an Excel or CSV file**.
 
-You upload an `.xlsx`. A **Python script that you can see and edit in the browser** turns the rows into JSON
+You upload an `.xlsx` or `.csv`. A **Python script that you can see and edit in the browser** turns the rows into JSON
 bodies. You inspect the result with a **dry run**, which sends nothing, and then the bodies are sent
 **one by one** while a monitor panel shows live progress.
 
@@ -79,8 +79,10 @@ On the first start, `data/secret.key` is generated. **Keep it** (see [Secrets](#
 
 1. **Pick a request** in the sidebar (collection → folder → request; right-click or `⋯` for
    create / rename / duplicate / delete / export; drag to move).
-2. **Data tab:** upload an `.xlsx` (max 10 MB) or click *Use sample*. Choose the sheet (default: the first)
-   and the header row (default: 1). A preview shows the first 50 rows and the detected type of each column.
+2. **Data tab:** upload an `.xlsx` or `.csv` (max 10 MB) or click *Use sample*. Choose the sheet (xlsx only; default:
+   the first) and the header row (default: 1). A preview shows the first 50 rows and the detected type of each column.
+   For CSV the delimiter (`,` `;` tab `|`, or Excel's `sep=` first line) and the encoding (UTF-8, also Excel's
+   "CSV UTF-8", UTF-16, or Windows-1252) are detected and shown next to the file name.
 3. **Script tab:** edit `transform(rows, ctx)` (line numbers, Python highlighting).
    `Ctrl/Cmd+S` saves, `Ctrl/Cmd+Enter` runs the dry run.
 4. **Run (dry run):** the script runs and nothing is sent.
@@ -105,7 +107,7 @@ def transform(rows, ctx):
 
 | | |
 |---|---|
-| `rows` | list of dicts. Keys are the header texts (stripped); values keep their native openpyxl types (`datetime`, `time`, `float`, `int`, `str`, `None`). `_row` is the Excel row number. Completely empty rows are skipped. Read with `data_only=True`. |
+| `rows` | list of dicts. Keys are the header texts (stripped); values keep their native openpyxl types (`datetime`, `time`, `float`, `int`, `str`, `None`). `_row` is the Excel row number. Completely empty rows are skipped. Read with `data_only=True`. **CSV:** every value is text (`str`), an empty cell is `None`, and `_row` is the record number (the row number Excel would show). Leading zeros survive (`0812…`), but dates and times arrive as written, so use `YYYY-MM-DD` and `HH:MM` for the default scripts. |
 | `ctx.log(msg)` | line in the script log (also `print(...)`). |
 | `ctx.skip(label, reason)` | marks a row/item invalid: shown in red, never sent; the script continues. |
 | `ctx.warn(label, msg)` | warning attached to an item; the item is still sent. |
@@ -114,7 +116,7 @@ def transform(rows, ctx):
 
 Any uncaught exception means the script failed and nothing is sent.
 
-Execution details: a separate subprocess per run (`python -I`). The xlsx is loaded **inside** that
+Execution details: a separate subprocess per run (`python -I`). The file is loaded **inside** that
 subprocess so date/time types survive. The default timeout is 60 s (`SCRIPT_TIMEOUT_SECONDS`, or per request in
 Settings). `ctx.call` is a JSON-lines RPC over stdin/stdout to the main process. A memory limit
 (`SCRIPT_MEMORY_LIMIT_MB`) is applied with `setrlimit` where the OS enforces it: **Linux yes, macOS and
@@ -306,14 +308,14 @@ API: HTTP tests use a fake local server.
 
 | File | Covers |
 |---|---|
-| `test_xlsx_loader.py` | date/time/number types, empty rows skipped, sheet + header row, duplicate/blank headers, type detection |
+| `test_xlsx_loader.py` | date/time/number types, empty rows skipped, sheet + header row, duplicate/blank headers, type detection; CSV: text values, quoted fields, delimiter/encoding detection, `sep=` line, renamed workbooks rejected |
 | `test_sandbox.py` | items/logs/skip/warn, line numbers in tracebacks, syntax errors, timeout kill, hard exit, read-only `ctx.vars`, `ctx.call` RPC, `DryRunBlocked` |
 | `test_default_scripts.py` | the five seed scripts, on the sample files converted to today's columns (`tests/helpers.py`): one bulk-schedule item with an array body of 31/25/31 shifts per employee in file order, bad-row skipping, bulk update (`HH:MM`, blank `updated_date`, bad rows), warehouse latitude skip and timezone rules, employee phone `08174949338`, `nik` as a string and role names, the auth check without a file |
 | `test_auth.py` | folder vs request token, manual Authorization rejected, empty token blocks, cURL masking, success criteria |
 | `test_runner.py` | success, `code != 200` = failure, 503 retry + backoff, 4xx never retried, stop on error, 401 pause → Resume re-sends only that item with the new token, 401 as failure when disabled, pause/stop, masking |
 | `test_db.py` | Alembic upgrade/downgrade from empty, seed only once, encryption at rest + lost key, export without secrets, cascade folder → request, retention, masking + 64 KB truncation in `run_items`, DB unavailable (503 + health), runner survives a DB outage, upload expiry |
 | `test_auth_profiles.py` | token endpoint form + caching + refresh before expiry, readable/masked errors, run refreshes once after 401 then pauses, pause when the token cannot be fetched, profile CRUD never returns the secret, folder profile used for dry run/cURL/send, delete blocked while in use, export/import by name |
-| `test_api.py` | end-to-end through the HTTP API: upload → dry run → send → 202 accepted data → history after restart → CSV; send guards (empty token, changed script/file, skipped items); `DryRunBlocked`; `ctx.call` through the engine; auth-check GET (no file, 401 shown as a failure); bulk update PUT; request token override; retry failed only; tree CRUD and move; upload limits |
+| `test_api.py` | end-to-end through the HTTP API: upload → dry run → send → 202 accepted data → history after restart → CSV; send guards (empty token, changed script/file, skipped items); `DryRunBlocked`; `ctx.call` through the engine; auth-check GET (no file, 401 shown as a failure); bulk update PUT; CSV upload → dry run → send (and leading zeros kept); request token override; retry failed only; tree CRUD and move; upload limits and accepted file types |
 
 ## Project layout
 
@@ -324,7 +326,7 @@ docker-compose.yml      app + MySQL (+ db-test for pytest)
 app/config.py           settings from .env
 app/db.py, models.py    SQLAlchemy 2.x (pool_pre_ping), Alembic helpers
 app/crypto.py           Fernet encryption of secrets, key in data/secret.key
-app/xlsx_loader.py      openpyxl loader + preview/type detection
+app/xlsx_loader.py      xlsx (openpyxl) and CSV loader + preview/type detection
 app/sandbox/            host.py (subprocess, timeout, RPC) and worker.py (runs the script)
 app/http_engine.py      {{vars}}, auth resolution, request preparation, success rules, cURL
 app/oauth.py            auth profiles: client-credentials token fetch + in-memory cache

@@ -15,7 +15,7 @@ function emptyState() {
   closeRequest();
   clear(editor).appendChild(el('div.empty-state',
     el('h2', 'Bulk API Runner'),
-    el('p', 'Pick a request in the sidebar. Upload an .xlsx in the Data tab, check the script in the Script tab, run a dry run, inspect the JSON in Output, then Send.'),
+    el('p', 'Pick a request in the sidebar. Upload an .xlsx or .csv file in the Data tab, check the script in the Script tab, run a dry run, inspect the JSON in Output, then Send.'),
     el('p.muted', 'Tip: create an auth profile (top bar → Auth profiles) and choose it in a folder\'s Auth tab, so tokens are fetched for you. Or paste a token into the bearer_token variable (Manage).')));
 }
 
